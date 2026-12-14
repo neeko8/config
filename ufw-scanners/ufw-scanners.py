@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""UFW scanner source list manager. Python 3.9+, active dual-stack UFW."""
+"""UFW scanner source list manager. Python 3.9+, dual-stack UFW."""
 import argparse
 import fcntl
 import ipaddress as ip
@@ -381,6 +381,119 @@ def timer_setup():
     print("Timer active: daily 03:30–03:50 Asia/Shanghai")
 
 
+def ensure_packages():
+    needed = []
+    for package, cmds in (("iproute2", ["ss"]), ("iptables", ["iptables", "ip6tables",
+                           "iptables-restore", "ip6tables-restore"]), ("ufw", ["ufw"])):
+        if not all(shutil.which(cmd) for cmd in cmds):
+            needed.append(package)
+    if not needed:
+        return
+    require(shutil.which("apt-get"), "Missing packages: " + ", ".join(needed))
+    # Never remove a competing firewall or persistent rules manager unattended.
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive", NEEDRESTART_MODE="l")
+    for args in (["update"], ["install", "-y", "--no-remove", "--no-install-recommends", *needed]):
+        subprocess.run(["apt-get", "-o", "DPkg::Lock::Timeout=60", *args],
+                       env=env, stdin=subprocess.DEVNULL, check=True)
+
+
+def detect_ssh():
+    sockets = set()
+    for unit in ("ssh.socket", "sshd.socket"):
+        result = subprocess.run(["systemctl", "show", "--property=Listen", "--value", unit],
+                                capture_output=True, text=True, timeout=10)
+        if result.returncode == 0:
+            sockets.update(re.findall(r"(\S+) \(Stream\)", result.stdout))
+    ports = set()
+    for line in run("ss", "-H", "-ltnp").splitlines():
+        fields = line.split(None, 5)
+        if len(fields) != 6:
+            continue
+        endpoint, owners = fields[3], fields[5]
+        host, _, port = endpoint.rpartition(":")
+        if not port.isdecimal() or not 1 <= int(port) <= 65535:
+            continue
+        if host != "*" and ip.ip_address(host.strip("[]").split("%")[0]).is_loopback:
+            continue
+        # Exclude session-owned SSH reverse forwards and unrelated systemd sockets.
+        daemon = re.search(r'\("(?:sshd|dropbear)",pid=(\d+),', owners)
+        if daemon:
+            try:
+                cmd = Path("/proc", daemon[1], "cmdline").read_bytes()
+            except OSError:
+                continue
+            if cmd.startswith(b"sshd: ") and b"[listener]" not in cmd:
+                continue
+        elif not ('"systemd",pid=1,' in owners and
+                  (endpoint in sockets or port in sockets or
+                   (host == "*" and f"[::]:{port}" in sockets))):
+            continue
+        ports.add(int(port))
+    conn = os.environ.get("SSH_CONNECTION", "").split()
+    if len(conn) == 4:
+        require(conn[-1].isdigit() and int(conn[-1]) in ports,
+                "Current SSH port is not a confirmed listener")
+    require(ports, "No external SSH listener confirmed. UFW will not be enabled.")
+    print("Detected SSH TCP ports:", *sorted(ports), flush=True)
+    return sorted(ports)
+
+
+def ssh_allowed(port):
+    status = run("ufw", "status")
+    return all(re.search(r"(?m)^" + str(port) + r"/tcp" + tag +
+                         r"\s+ALLOW(?: IN)?\s+Anywhere" + tag + r"[ \t]*(?:#.*)?$",
+                         status) for tag in ("", r" \(v6\)"))
+
+
+def activate_ufw(ports, install):
+    active = "Status: active" in run("ufw", "status")
+    if active:
+        if install:
+            rules = run("ufw", "show", "added").splitlines()
+            simple = all(re.fullmatch(r"ufw allow (?:[0-9]+(?:/tcp|/udp)?|OpenSSH)", line)
+                         for line in rules if line.startswith("ufw "))
+            for p in ports:
+                if ssh_allowed(p):
+                    print(f"SSH {p}/tcp already allowed on IPv4 and IPv6")
+                elif simple and not any("OpenSSH" in line for line in rules):
+                    run("ufw", "allow", f"{p}/tcp")
+                    require(ssh_allowed(p), f"Check UFW access to {p}/tcp")
+                else:
+                    print(f"Preserving existing custom UFW policy. Verify SSH {p}/tcp manually.")
+        return None
+    require(install and ports, "Run install first to activate UFW")
+    require(shutil.which("systemd-run"), "systemd-run required for activation rollback")
+    # Do not override hand-written restrictions on a previously disabled firewall.
+    existing = run("ufw", "show", "added").splitlines()
+    for rule in existing:
+        if not rule.startswith("ufw "):
+            continue
+        require(re.fullmatch(r"ufw allow (?:[0-9]+(?:/tcp|/udp)?|OpenSSH)", rule),
+                "Review pre-existing custom UFW rules before enabling manually")
+    print("First activation: other inbound services may need explicit allow rules.", flush=True)
+    for p in ports:
+        run("ufw", "allow", f"{p}/tcp")
+    require(ports == detect_ssh(), "SSH listeners changed during setup")
+    task = f"{NAME}-rescue-{os.getpid()}"
+    run("systemd-run", "--unit=" + task, "--on-active=5min", "--timer-property=AccuracySec=1s",
+        shutil.which("ufw"), "--force", "disable")
+    try:
+        run("ufw", "--force", "enable")
+        require("Status: active" in run("ufw", "status") and all(map(ssh_allowed, ports)),
+                "SSH dual-stack allow check failed")
+        run("systemctl", "enable", "ufw.service")
+        return task
+    except BaseException:
+        abort_activation(task)
+        raise
+
+
+def abort_activation(task):
+    run("ufw", "--force", "disable")
+    run("systemctl", "stop", task + ".timer")
+    print("Reverted UFW to inactive. Prepared SSH allow entries retained.", file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("install", "check", "update", "status", "rollback", "remove"))
@@ -389,59 +502,77 @@ def main():
     args = parser.parse_args()
     require(os.geteuid() == 0, "Run as root")
     os.environ.update(PATH="/usr/sbin:/usr/bin:/sbin:/bin", LC_ALL="C")
-    os.umask(0o077)
+    os.umask(0o022)
     require(sys.version_info >= (3, 9), "Python 3.9+ required")
+    installing = args.action == "install"
+    if installing:
+        require(Path("/run/systemd/system").is_dir(), "systemd required")
+        timer_paths()
+        ensure_packages()
+    os.umask(0o077)
     for name in ("ufw", "iptables", "ip6tables", "iptables-restore", "ip6tables-restore", "ss"):
         require(shutil.which(name), f"Missing tool: {name}")
     if args.action in ("install", "check", "update"):
         require(shutil.which("curl"), "curl required")
-    if args.action == "install":
-        require(Path("/run/systemd/system").is_dir(), "systemd required")
-        timer_paths()
     STATE.mkdir(mode=0o700, exist_ok=True)
     require(not STATE.is_symlink() and STATE.stat().st_uid == 0 and
             STATE.stat().st_mode & 0o077 == 0, "Unsafe state directory permissions")
     with (STATE / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        require("Status: active" in run("ufw", "status"), "UFW must already be active")
         require(re.search(r'(?m)^IPV6=["\x27]?yes["\x27]?\s*$', Path("/etc/default/ufw").read_text()),
                 "Dual-stack UFW required")
-        families = [Family(4), Family(6)]
-        old = {f.v: f.old for f in families}
-        if args.action == "status":
-            for f in families:
-                f.verify(f.old)
-                print(f"IPv{f.v}: {len(f.old)} verified rules")
-            stamp = STATE / "last-success"
-            if stamp.exists():
-                print("Last source refresh:", stamp.read_text().strip())
-            return
-        if args.action == "remove":
-            timer = UNITS / (NAME + ".timer")
-            if timer.exists() and timer.read_text() == TIMER:
-                run("systemctl", "disable", "--now", NAME+".timer")
-            apply(families, {4: [], 6: []})
-            print("Rules removed. Any local executable, disabled units and backups are retained.")
-            return
-        if args.action == "rollback":
-            rows = previous()
-            guard(rows, old, True)
-            apply(families, rows)
-            return
-        rows = fetch_all()
-        if args.action == "check":
-            for v in rows:
-                for sign, changes in (("+", set(rows[v])-set(old[v])), ("-", set(old[v])-set(rows[v]))):
-                    print(f"IPv{v} {sign}{len(changes)}")
-                    if old[v]:
-                        for g, net in sorted(changes):
-                            print(sign, g, net)
-        guard(rows, old, args.accept_change)
-        apply(families, rows, check=args.action == "check")
-        if args.action != "check":
-            write(STATE / "last-success", time.strftime("%Y-%m-%d %H:%M:%S UTC\n", time.gmtime()))
-        if args.action == "install":
-            timer_setup()
+        fresh = installing and "Status: active" not in run("ufw", "status")
+        ports = detect_ssh() if installing else []
+        prefetched = fetch_all() if fresh else None
+        if prefetched:
+            guard(prefetched, {4: [], 6: []})
+        task = activate_ufw(ports, installing)
+        try:
+            families = [Family(4), Family(6)]
+            old = {f.v: f.old for f in families}
+            if args.action == "status":
+                for f in families:
+                    f.verify(f.old)
+                    print(f"IPv{f.v}: {len(f.old)} verified rules")
+                stamp = STATE / "last-success"
+                if stamp.exists():
+                    print("Last source refresh:", stamp.read_text().strip())
+                return
+            if args.action == "remove":
+                timer = UNITS / (NAME + ".timer")
+                if timer.exists() and timer.read_text() == TIMER:
+                    run("systemctl", "disable", "--now", NAME+".timer")
+                apply(families, {4: [], 6: []})
+                print("Rules removed. Any local executable, disabled units and backups are retained.")
+                return
+            if args.action == "rollback":
+                rows = previous()
+                guard(rows, old, True)
+                apply(families, rows)
+                return
+            rows = prefetched or fetch_all()
+            if args.action == "check":
+                for v in rows:
+                    for sign, changes in (("+", set(rows[v])-set(old[v])), ("-", set(old[v])-set(rows[v]))):
+                        print(f"IPv{v} {sign}{len(changes)}")
+                        if old[v]:
+                            for g, net in sorted(changes):
+                                print(sign, g, net)
+            guard(rows, old, args.accept_change)
+            apply(families, rows, check=args.action == "check")
+            if args.action != "check":
+                write(STATE / "last-success", time.strftime("%Y-%m-%d %H:%M:%S UTC\n", time.gmtime()))
+            if args.action == "install":
+                timer_setup()
+                if task:
+                    require(ports == detect_ssh() and all(map(ssh_allowed, ports)),
+                            "SSH check failed after rule installation")
+                    run("systemctl", "is-active", task + ".timer")
+                    run("systemctl", "stop", task + ".timer")
+        except BaseException:
+            if task:
+                abort_activation(task)
+            raise
 
 
 if __name__ == "__main__":
