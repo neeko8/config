@@ -1,10 +1,16 @@
 # UFW 扫描来源自动更新
 
-为已经启用双栈 UFW 的 Linux 服务器维护入站来源拒绝清单，覆盖 IPv4 和 IPv6。新连接在普通 UFW 用户放行规则前匹配，命中后 DROP。保留已建立的连接。此工具处理本机 INPUT，不管理容器转发、上游云防火墙或代理背后的原始客户端地址。
+为使用双栈 UFW 的 Linux 服务器维护入站来源拒绝清单，覆盖 IPv4 和 IPv6。新连接在普通 UFW 用户放行规则前匹配，命中后 DROP。保留已建立的连接。此工具处理本机 INPUT，不管理容器转发、上游云防火墙或代理背后的原始客户端地址。
 
 ## 一键安装
 
-适用于使用 systemd、标准 UFW before 链的 Debian / Ubuntu 类系统。需要 Python 3.9+、curl、sha256sum、iproute2、iptables、ip6tables、UFW，普通用户还需要 sudo。已在 Ubuntu ARM64 测试。安装前请确保 `sudo ufw status` 显示 active，`/etc/default/ufw` 已设置 `IPV6=yes`，且你的管理端口已放行。脚本不会自行开启防火墙、安装软件包或改 SSH 端口。远程管理时保留一个可用会话和控制台恢复途径。
+适合使用 systemd 和标准 UFW 规则的 Debian / Ubuntu 服务器。需要 curl、bash、sha256sum、Python 3.9+，普通用户还需要 sudo。请先保留当前 SSH 会话，准备好云控制台。**首次启用 UFW 可能阻断网站、面板等其他入站服务，请预先规划需要开放的业务端口。**
+
+- 安装模式会通过 APT 自动补装缺少的 UFW、iptables 和 iproute2。若需要移除已有软件（例如部分系统上的 iptables-persistent），安装会停止，避免破坏现有防火墙规则。
+- 检查 OpenSSH、Dropbear 和 systemd SSH 套接字的实际 TCP 监听，支持非 22 和多端口。找不到可确认的外部监听或发现当前 SSH 连接端口不匹配时停止。不会修改 SSH 自身配置。
+- 仅首次启用时，先为识别到的端口建立双栈放行规则，再启动 UFW。正常安装会对这些端口开放所有来源。已存在复杂规则且 UFW 未启用时需先人工检查。已开启 UFW 时保留自定义来源限制，简单规则缺少 SSH 放行时自动补充。定时刷新不会更改 SSH 策略。
+- 首次启用前安排 5 分钟恢复任务。启用后检查端口和规则，失败时尝试立即停用 UFW，安装意外中断时由恢复任务执行。成功后立即取消恢复任务。此机制不能验证远端实际可达性，不覆盖重启、上游安全组或其他防火墙。请保持原会话并另开一个 SSH 连接确认。
+- 要求 /etc/default/ufw 中 IPV6=yes。check 模式不安装或开启 UFW，仅适用于已有双栈 UFW 的机器。remove 不关闭 UFW 或删除 SSH 放行项。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/neeko8/config/main/ufw-scanners/install.sh | bash
@@ -13,8 +19,8 @@ curl -fsSL https://raw.githubusercontent.com/neeko8/config/main/ufw-scanners/ins
 以上命令会执行该仓库 main 分支的 [安装入口](./install.sh)。入口下载固定提交的 Python 脚本，核对 SHA-256 后再请求管理员权限。想先审阅或测试可用下面的命令。只有最后一行执行安装。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/neeko8/config/8718a78233215a1a6884fd8e88b7f296e855aef4/ufw-scanners/ufw-scanners.py -o ufw-scanners.py
-echo '79362ac07e0eea7479c0e240fe9b0bd7907f7a29f3fd3d5cbe541cbab3aa5512  ufw-scanners.py' | sha256sum -c -
+curl -fsSL https://raw.githubusercontent.com/neeko8/config/a06fcd282ff655b13da32289204669e4279f321b/ufw-scanners/ufw-scanners.py -o ufw-scanners.py
+echo 'c07cb5e379faf9bba58130f9fabd14b19e7b039a4880942d21b1293df78528d2  ufw-scanners.py' | sha256sum -c -
 sudo python3 -I ufw-scanners.py check
 sudo python3 -I ufw-scanners.py install
 ```
